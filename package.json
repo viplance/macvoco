@@ -1,0 +1,15 @@
+{
+  "name": "macvoco",
+  "version": "1.0.0",
+  "description": "MacVoco — low-CPU Apple Silicon voice control menu bar app for macOS.",
+  "private": true,
+  "author": "Dzmitry Sharko",
+  "license": "MIT",
+  "scripts": {
+    "start": "node ./scripts/start.mjs",
+    "build:icons": "node ./scripts/build-icons.mjs",
+    "build:app": "node ./scripts/build.mjs",
+    "test": "node ./scripts/test.mjs",
+    "clean": "rm -rf build .build"
+  }
+}

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>MacVoco</string>
+	<key>CFBundleDisplayName</key>
+	<string>MacVoco</string>
+	<key>CFBundleIdentifier</key>
+	<string>enotix.MacVoco</string>
+	<key>CFBundleExecutable</key>
+	<string>MacVoco</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MacVoco listens to your selected microphone on-device to detect your voice commands.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>MacVoco uses Apple Silicon on-device speech recognition to match your configured voice phrases.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Dzmitry Sharko</string>
+</dict>
+</plist>

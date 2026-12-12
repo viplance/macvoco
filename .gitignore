@@ -1,0 +1,33 @@
+build/
+.build/
+DerivedData/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+*.xcodeproj/project.xcworkspace/
+
+# Local credentials, config, and signing material
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.p8
+*.key
+*.pem
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
+credentials.json
+secrets.json
+config.json
+
+# Release packages, logs, and editor state
+*.dmg
+*.pkg
+*.zip
+*.log
+.vscode/
+.idea/
+node_modules/

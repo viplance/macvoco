@@ -19,9 +19,10 @@ enum SelfTests {
         testEnergyVAD()
         testConfigPersistence()
         testAudioDeviceEnumeration()
+        testSpeakerVerificationMath()
 
         if failures.isEmpty {
-            print("MacVoco self-tests passed (5 suites).")
+            print("MacVoco self-tests passed (6 suites).")
             return 0
         } else {
             fputs("MacVoco self-tests failed with \(failures.count) error(s).\n", stderr)
@@ -55,6 +56,8 @@ enum SelfTests {
         expect(PhraseMatcher.match(transcript: "please open safari private now", commands: commands)?.id == safariPro.id, "Should prefer longest phrase match")
         expect(PhraseMatcher.match(transcript: "open notes", commands: commands) == nil, "Should ignore disabled commands")
         expect(PhraseMatcher.match(transcript: "i am awake upstairs", commands: commands) == nil, "Should enforce word boundaries")
+        expect(PhraseMatcher.match(transcript: "open safari", commands: commands, isScreenLocked: true) == nil, "Should ignore openApp commands on locked screen")
+        expect(PhraseMatcher.match(transcript: "wake up", commands: commands, isScreenLocked: true)?.id == wake.id, "Should allow wakeAndUnlock on locked screen")
     }
 
     private static func testEnergyVAD() {
@@ -136,5 +139,38 @@ enum SelfTests {
         for mic in mics {
             expect(!mic.uid.isEmpty && !mic.name.isEmpty && mic.channels > 0, "Enumerated mic should have valid metadata")
         }
+    }
+
+    private static func testSpeakerVerificationMath() {
+        let a: [Float] = [3, 4, 0]
+        let b: [Float] = [6, 8, 0]
+        let c: [Float] = [-3, -4, 0]
+        let ortho: [Float] = [0, 0, 5]
+
+        expect(abs(SpeakerVerifier.cosineSimilarity(a, b) - 1.0) < 0.0001, "Parallel vectors should have cosine similarity 1.0")
+        expect(abs(SpeakerVerifier.cosineSimilarity(a, c) + 1.0) < 0.0001, "Opposite vectors should have cosine similarity -1.0")
+        expect(abs(SpeakerVerifier.cosineSimilarity(a, ortho)) < 0.0001, "Orthogonal vectors should have cosine similarity 0.0")
+
+        let avg = SpeakerVerifier.averageVoiceprint(embeddings: [a, b])
+        expect(abs(SpeakerVerifier.cosineSimilarity(avg, a) - 1.0) < 0.0001, "Averaged voiceprint should remain unit-normalized and aligned")
+        let multi = SpeakerVerifier.verifyScore(embedding: a, centroid: avg, prototypes: [a, b])
+        expect(abs(multi - 1.0) < 0.0001, "Multi-prototype score should be 1.0 for identical vectors")
+        let consistency = SpeakerVerifier.selfConsistency(embeddings: [a, b])
+        expect(abs(consistency - 1.0) < 0.0001, "Self-consistency of parallel vectors should be 1.0")
+
+        // Verify silence trimming preserves active voice region
+        var clip = [Float](repeating: 0.0005, count: 1600)
+        clip.append(contentsOf: [Float](repeating: 0.15, count: 3200))
+        clip.append(contentsOf: [Float](repeating: 0.0005, count: 1600))
+        let trimmed = SpeakerVerifier.trimSilence(samples: clip)
+        expect(trimmed.count < clip.count && trimmed.count >= 3200, "Silence trimming should remove outer silence while keeping voice")
+
+        let tiled = SpeakerVerifier.tileToWindow(trimmed, targetLength: 16_000)
+        expect(tiled.count == 16_000, "Tiled window should fill exact target length")
+        expect(tiled.contains { abs($0) > 0.1 }, "Tiled window should preserve voice signal")
+
+        // Verify default config has verification inactive until calibrated
+        let def = AppConfig.defaultConfig()
+        expect(!def.isVoiceVerificationActive, "Voice verification must be inactive by default")
     }
 }

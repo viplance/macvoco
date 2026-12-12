@@ -58,7 +58,77 @@ struct AppConfig: Codable, Equatable {
     /// Prevents idle system sleep (display can still sleep & lock) while Mode is On
     /// so MacVoco can hear "wake up" even with the display off.
     var keepSystemAwakeWhenOn: Bool
+    /// Optional speaker verification: when enabled AND calibrated, commands only execute
+    /// when the speaker's voiceprint matches the calibrated owner.
+    var voiceVerificationEnabled: Bool
+    /// Cosine similarity threshold (0.45...0.85) for speaker verification.
+    var voiceVerificationThreshold: Double
+    /// 256-dimensional L2-normalized WeSpeaker centroid embedding for the owner's voice.
+    var speakerVoiceprint: [Float]?
+    /// Individual L2-normalized calibration embeddings (multi-prototype matching for short phrases).
+    var speakerVoiceprints: [[Float]]?
+    var speakerCalibrationSamples: Int
     var commands: [VoiceCommand]
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case selectedMicrophoneUID
+        case localeIdentifier
+        case sensitivity
+        case keepSystemAwakeWhenOn
+        case voiceVerificationEnabled
+        case voiceVerificationThreshold
+        case speakerVoiceprint
+        case speakerVoiceprints
+        case speakerCalibrationSamples
+        case commands
+    }
+
+    init(
+        mode: AppMode,
+        selectedMicrophoneUID: String?,
+        localeIdentifier: String,
+        sensitivity: Double,
+        keepSystemAwakeWhenOn: Bool,
+        voiceVerificationEnabled: Bool = false,
+        voiceVerificationThreshold: Double = 0.62,
+        speakerVoiceprint: [Float]? = nil,
+        speakerVoiceprints: [[Float]]? = nil,
+        speakerCalibrationSamples: Int = 0,
+        commands: [VoiceCommand]
+    ) {
+        self.mode = mode
+        self.selectedMicrophoneUID = selectedMicrophoneUID
+        self.localeIdentifier = localeIdentifier
+        self.sensitivity = sensitivity
+        self.keepSystemAwakeWhenOn = keepSystemAwakeWhenOn
+        self.voiceVerificationEnabled = voiceVerificationEnabled
+        self.voiceVerificationThreshold = voiceVerificationThreshold
+        self.speakerVoiceprint = speakerVoiceprint
+        self.speakerVoiceprints = speakerVoiceprints
+        self.speakerCalibrationSamples = speakerCalibrationSamples
+        self.commands = commands
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = AppConfig.defaultConfig()
+        mode = try c.decodeIfPresent(AppMode.self, forKey: .mode) ?? def.mode
+        selectedMicrophoneUID = try c.decodeIfPresent(String.self, forKey: .selectedMicrophoneUID)
+        localeIdentifier = try c.decodeIfPresent(String.self, forKey: .localeIdentifier) ?? def.localeIdentifier
+        sensitivity = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? def.sensitivity
+        keepSystemAwakeWhenOn = try c.decodeIfPresent(Bool.self, forKey: .keepSystemAwakeWhenOn) ?? def.keepSystemAwakeWhenOn
+        voiceVerificationEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceVerificationEnabled) ?? false
+        voiceVerificationThreshold = try c.decodeIfPresent(Double.self, forKey: .voiceVerificationThreshold) ?? 0.62
+        speakerVoiceprint = try c.decodeIfPresent([Float].self, forKey: .speakerVoiceprint)
+        speakerVoiceprints = try c.decodeIfPresent([[Float]].self, forKey: .speakerVoiceprints)
+        speakerCalibrationSamples = try c.decodeIfPresent(Int.self, forKey: .speakerCalibrationSamples) ?? 0
+        commands = try c.decodeIfPresent([VoiceCommand].self, forKey: .commands) ?? def.commands
+    }
+
+    var isVoiceVerificationActive: Bool {
+        voiceVerificationEnabled && (speakerVoiceprint?.count == 256)
+    }
 
     static func defaultConfig() -> AppConfig {
         AppConfig(
@@ -67,6 +137,10 @@ struct AppConfig: Codable, Equatable {
             localeIdentifier: "en-US",
             sensitivity: 0.55,
             keepSystemAwakeWhenOn: true,
+            voiceVerificationEnabled: false,
+            voiceVerificationThreshold: 0.62,
+            speakerVoiceprint: nil,
+            speakerCalibrationSamples: 0,
             commands: [
                 VoiceCommand(phrase: "wake up", action: .wakeAndUnlock, enabled: true),
                 VoiceCommand(
@@ -134,13 +208,17 @@ enum PhraseMatcher {
 
     /// Returns the best matching enabled command for a recognized transcript.
     /// Matches on whole-word boundaries and prefers the longest phrase.
-    static func match(transcript: String, commands: [VoiceCommand]) -> VoiceCommand? {
+    /// When `isScreenLocked` is true, only `.wakeAndUnlock` commands are eligible.
+    static func match(transcript: String, commands: [VoiceCommand], isScreenLocked: Bool = false) -> VoiceCommand? {
         let normalizedTranscript = normalize(transcript)
         guard !normalizedTranscript.isEmpty else { return nil }
         let paddedTranscript = " \(normalizedTranscript) "
 
         var best: (command: VoiceCommand, length: Int)? = nil
         for command in commands where command.enabled {
+            if isScreenLocked {
+                guard case .wakeAndUnlock = command.action else { continue }
+            }
             let phrase = normalize(command.phrase)
             guard !phrase.isEmpty else { continue }
             let needle = " \(phrase) "

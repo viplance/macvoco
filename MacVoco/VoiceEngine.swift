@@ -312,9 +312,13 @@ final class VoiceEngine {
     private var accumulatorSampleRate: Double = 48_000
     private var accumulatorFormat: AVAudioFormat?
 
-    // Pre-roll ring buffer (stored in 16 kHz speechFormat)
+    // Pre-roll ring buffer (stored in 16 kHz speechFormat for SpeechRecognizer, plus native-rate for artifact-free verification)
     private var preRollBuffers: [AVAudioPCMBuffer] = []
+    private var preRollNativeChunks: [[Float]] = []
     private let maxPreRollBuffers = 8
+    // Active recognition session native-rate mono samples (resampled in one clean pass on command match)
+    private var sessionNativeSamples: [Float] = []
+    private let maxSessionNativeDurationSeconds: Double = 10.0
 
     // Configuration state (guarded on workQueue)
     private var isRunning = false
@@ -346,7 +350,7 @@ final class VoiceEngine {
     var onStateChange: ((EngineState) -> Void)?
     var onLevelChange: ((Float) -> Void)?
     var onTranscript: ((String) -> Void)?
-    var onCommandMatched: ((VoiceCommand, String) -> Void)?
+    var onCommandMatched: ((VoiceCommand, String, [Float]) -> Void)?
     var onDiagnostic: ((String) -> Void)?
 
     deinit {
@@ -421,6 +425,7 @@ final class VoiceEngine {
             self.teardownCaptureLocked()
             self.accumulator.removeAll(keepingCapacity: false)
             self.preRollBuffers.removeAll(keepingCapacity: false)
+            self.preRollNativeChunks.removeAll(keepingCapacity: false)
             self.vad.reset()
             self.updatePowerAssertion(enabled: false)
             self.emitState(.off)
@@ -450,6 +455,7 @@ final class VoiceEngine {
         teardownCaptureLocked()
         accumulator.removeAll(keepingCapacity: true)
         preRollBuffers.removeAll(keepingCapacity: true)
+        preRollNativeChunks.removeAll(keepingCapacity: true)
         vad.reset()
 
         guard let mic = AudioDevices.resolveMicrophone(uid: selectedMicUID) else {
@@ -559,11 +565,21 @@ final class VoiceEngine {
 
         let decision = vad.process(rms: rms, now: now)
         let speechBuf = convertToSpeechBufferLocked(buffer)
+        let nativeChunk: [Float]
+        if let ptr = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+            nativeChunk = Array(UnsafeBufferPointer(start: ptr, count: Int(buffer.frameLength)))
+        } else {
+            nativeChunk = []
+        }
 
         if !decision.isSpeechActive {
             preRollBuffers.append(speechBuf)
+            preRollNativeChunks.append(nativeChunk)
             if preRollBuffers.count > maxPreRollBuffers {
                 preRollBuffers.removeFirst(preRollBuffers.count - maxPreRollBuffers)
+            }
+            if preRollNativeChunks.count > maxPreRollBuffers {
+                preRollNativeChunks.removeFirst(preRollNativeChunks.count - maxPreRollBuffers)
             }
             if decision.didEndSpeech {
                 finishRecognitionLocked()
@@ -575,7 +591,10 @@ final class VoiceEngine {
             startRecognitionLocked(now: now)
         }
 
-        recognitionRequest?.append(speechBuf)
+        if recognitionRequest != nil {
+            recognitionRequest?.append(speechBuf)
+            appendSessionNativeLocked(nativeChunk)
+        }
 
         if recognitionRequest != nil && (now - recognitionStartedAt >= maxContinuousRecognitionSeconds) {
             finishRecognitionLocked()
@@ -602,6 +621,11 @@ final class VoiceEngine {
             request.contextualStrings = activePhrases
         }
 
+        sessionNativeSamples.removeAll(keepingCapacity: true)
+        for chunk in preRollNativeChunks {
+            appendSessionNativeLocked(chunk)
+        }
+        preRollNativeChunks.removeAll(keepingCapacity: true)
         for buffered in preRollBuffers {
             request.append(buffered)
         }
@@ -675,10 +699,24 @@ final class VoiceEngine {
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
+        sessionNativeSamples.removeAll(keepingCapacity: false)
+    }
+
+    private func appendSessionNativeLocked(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        let maxSamples = Int(accumulatorSampleRate * maxSessionNativeDurationSeconds)
+        guard sessionNativeSamples.count < maxSamples else { return }
+        let remaining = maxSamples - sessionNativeSamples.count
+        if samples.count <= remaining {
+            sessionNativeSamples.append(contentsOf: samples)
+        } else {
+            sessionNativeSamples.append(contentsOf: samples.prefix(remaining))
+        }
     }
 
     private func evaluateTranscriptLocked(_ transcript: String) {
-        guard let matched = PhraseMatcher.match(transcript: transcript, commands: commands) else {
+        let locked = ActionExecutor.isScreenLocked()
+        guard let matched = PhraseMatcher.match(transcript: transcript, commands: commands, isScreenLocked: locked) else {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -687,14 +725,160 @@ final class VoiceEngine {
         }
         lastTriggerByCommandID[matched.id] = now
 
+        let nativeSamples = sessionNativeSamples
+        let nativeRate = accumulatorSampleRate
         teardownRecognitionLocked()
         vad.reset()
         if isRunning {
             emitState(.standby)
         }
 
+        // Single-pass artifact-free resample to 16 kHz for speaker verification.
+        let capturedAudio16k = SpeakerVerifier.resampleTo16k(samples: nativeSamples, fromSampleRate: nativeRate)
+
         DispatchQueue.main.async { [weak self] in
-            self?.onCommandMatched?(matched, transcript)
+            self?.onCommandMatched?(matched, transcript, capturedAudio16k)
+        }
+    }
+
+    /// Continuous non-stop voice capture for live calibration & real-time speaker testing.
+    /// Automatically detects spoken segments via EnergyVAD and emits clean, single-pass
+    /// resampled 16 kHz utterances every ~1.6s of active speech (or on pause >= 0.8s).
+    final class LiveTrainingSession {
+        private let queue = DispatchQueue(label: "enotix.MacVoco.live-training", qos: .userInitiated)
+        private var capture: HALMicrophoneCapture?
+        private var sampleRate: Double = 48_000
+        private var chunkAccumulator: [Float] = []
+        private var voicedNativeSamples: [Float] = []
+        private var preRollNative: [[Float]] = []
+        private let vad = EnergyVAD()
+        private var lastLevelTime: TimeInterval = 0
+        private var running = false
+
+        var onLevel: ((Float) -> Void)?
+        var onUtterance: (([Float]) -> Void)?
+        var onError: ((String) -> Void)?
+
+        init() {
+            vad.sensitivity = 0.60
+            vad.hangoverSeconds = 0.55
+        }
+
+        func start(selectedMicrophoneUID: String?) {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.stopLocked()
+                guard let mic = AudioDevices.resolveMicrophone(uid: selectedMicrophoneUID) else {
+                    DispatchQueue.main.async { self.onError?("No microphone available") }
+                    return
+                }
+                do {
+                    let hal = try HALMicrophoneCapture(device: mic)
+                    self.sampleRate = hal.monoFormat.sampleRate
+                    self.running = true
+                    self.vad.reset()
+                    self.chunkAccumulator.removeAll(keepingCapacity: true)
+                    self.voicedNativeSamples.removeAll(keepingCapacity: true)
+                    self.preRollNative.removeAll(keepingCapacity: true)
+
+                    hal.onMonoBuffer = { [weak self] monoBuf in
+                        guard let self, let ptr = monoBuf.floatChannelData?[0], monoBuf.frameLength > 0 else { return }
+                        let copy = Array(UnsafeBufferPointer(start: ptr, count: Int(monoBuf.frameLength)))
+                        self.queue.async { [weak self] in
+                            self?.ingestLocked(copy)
+                        }
+                    }
+                    try hal.start()
+                    self.capture = hal
+                } catch {
+                    DispatchQueue.main.async { self.onError?(error.localizedDescription) }
+                }
+            }
+        }
+
+        func stop() {
+            queue.async { [weak self] in
+                self?.stopLocked()
+            }
+        }
+
+        private func stopLocked() {
+            running = false
+            capture?.stop()
+            capture = nil
+            chunkAccumulator.removeAll(keepingCapacity: false)
+            voicedNativeSamples.removeAll(keepingCapacity: false)
+            preRollNative.removeAll(keepingCapacity: false)
+            DispatchQueue.main.async { [weak self] in
+                self?.onLevel?(0)
+            }
+        }
+
+        private func ingestLocked(_ samples: [Float]) {
+            guard running else { return }
+            chunkAccumulator.append(contentsOf: samples)
+            let chunkFrames = max(1024, Int((sampleRate * 0.08).rounded()))
+
+            while chunkAccumulator.count >= chunkFrames {
+                let chunk = Array(chunkAccumulator.prefix(chunkFrames))
+                chunkAccumulator.removeFirst(chunkFrames)
+                processChunkLocked(chunk)
+            }
+        }
+
+        private func processChunkLocked(_ chunk: [Float]) {
+            let now = ProcessInfo.processInfo.systemUptime
+            var rms: Float = 0
+            vDSP_rmsqv(chunk, 1, &rms, vDSP_Length(chunk.count))
+
+            if now - lastLevelTime >= 0.05 {
+                lastLevelTime = now
+                let normalized = min(1.0, max(0.0, pow(rms * 14.0, 0.75)))
+                DispatchQueue.main.async { [weak self] in self?.onLevel?(normalized) }
+            }
+
+            let decision = vad.process(rms: rms, now: now)
+            if !decision.isSpeechActive {
+                preRollNative.append(chunk)
+                if preRollNative.count > 4 {
+                    preRollNative.removeFirst(preRollNative.count - 4)
+                }
+                if decision.didEndSpeech {
+                    emitIfReadyLocked(minSeconds: 0.75)
+                }
+                return
+            }
+
+            if decision.didStartSpeech && voicedNativeSamples.isEmpty {
+                for pre in preRollNative {
+                    voicedNativeSamples.append(contentsOf: pre)
+                }
+                preRollNative.removeAll(keepingCapacity: true)
+            }
+            voicedNativeSamples.append(contentsOf: chunk)
+
+            // Emit a clean ~1.6s utterance continuously while speaking non-stop!
+            if Double(voicedNativeSamples.count) >= sampleRate * 1.65 {
+                emitIfReadyLocked(minSeconds: 0.75)
+            }
+        }
+
+        private func emitIfReadyLocked(minSeconds: Double) {
+            let minSamples = Int(sampleRate * minSeconds)
+            guard voicedNativeSamples.count >= minSamples else {
+                voicedNativeSamples.removeAll(keepingCapacity: true)
+                return
+            }
+            let raw = voicedNativeSamples
+            voicedNativeSamples.removeAll(keepingCapacity: true)
+            let resampled16k = SpeakerVerifier.resampleTo16k(samples: raw, fromSampleRate: sampleRate)
+            DispatchQueue.main.async { [weak self] in
+                self?.onUtterance?(resampled16k)
+            }
+        }
+
+        deinit {
+            capture?.stop()
         }
     }
 

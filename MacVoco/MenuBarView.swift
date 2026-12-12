@@ -9,6 +9,7 @@ struct MenuBarView: View {
     @State private var editingCommand: VoiceCommand? = nil
     @State private var showTuning = false
     @State private var showPasswordEditor = false
+    @State private var showCalibration = false
     @State private var passwordInput = ""
     @State private var passwordError: String? = nil
 
@@ -21,6 +22,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     permissionsSection
                     microphoneSection
+                    voiceVerificationSection
                     if hasWakeUnlockCommand || showPasswordEditor {
                         unlockPasswordSection
                     }
@@ -32,7 +34,7 @@ struct MenuBarView: View {
             Divider()
             footerSection
         }
-        .frame(width: 390, height: 560)
+        .frame(width: 390, height: 590)
         .sheet(isPresented: $isAddingCommand) {
             CommandEditorSheet(existing: nil) { newCommand in
                 controller.addCommand(newCommand)
@@ -45,6 +47,9 @@ struct MenuBarView: View {
             CommandEditorSheet(existing: cmd) { updated in
                 controller.updateCommand(updated)
             }
+        }
+        .sheet(isPresented: $showCalibration) {
+            VoiceCalibrationSheet(controller: controller)
         }
     }
 
@@ -247,6 +252,90 @@ struct MenuBarView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Voice Verification (Speaker Lock)
+
+    private var voiceVerificationSection: some View {
+        let isCalibrated = controller.config.speakerVoiceprint?.count == SpeakerVerifier.embeddingDimension
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Voice Verification", systemImage: "person.wave.2.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { controller.config.voiceVerificationEnabled && isCalibrated },
+                    set: { newValue in
+                        if newValue && !isCalibrated {
+                            showCalibration = true
+                        } else {
+                            controller.setVoiceVerificationEnabled(newValue)
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+            }
+
+            HStack(spacing: 8) {
+                if isCalibrated {
+                    Text(controller.config.voiceVerificationEnabled
+                         ? "Only my voice (\(controller.config.speakerCalibrationSamples) samples)"
+                         : "Calibrated (disabled)")
+                        .font(.caption2)
+                        .foregroundStyle(controller.config.voiceVerificationEnabled ? .green : .secondary)
+                } else {
+                    Text("Optional · accepts any voice until calibrated")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let score = controller.lastVoiceScore, controller.config.isVoiceVerificationActive {
+                    Text("Last: \(Int((score * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if controller.config.isVoiceVerificationActive {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Match Strictness")
+                            .font(.caption)
+                        Spacer()
+                        Text("\(Int((controller.config.voiceVerificationThreshold * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { controller.config.voiceVerificationThreshold },
+                            set: { controller.setVoiceVerificationThreshold($0) }
+                        ),
+                        in: 0.10...0.95
+                    )
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button(isCalibrated ? "Recalibrate..." : "Calibrate My Voice...") {
+                    showCalibration = true
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                if isCalibrated {
+                    Button("Clear", role: .destructive) {
+                        controller.clearVoiceprint()
+                    }
+                    .controlSize(.small)
+                }
+            }
         }
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
@@ -601,5 +690,318 @@ private struct CommandEditorSheet: View {
             appPath = url.path
             appName = url.deletingPathExtension().lastPathComponent
         }
+    }
+}
+
+private final class LiveCalibrationState: ObservableObject {
+    enum Mode: String, CaseIterable, Identifiable {
+        case train = "Train (Non-Stop)"
+        case test = "Test Only"
+        var id: String { rawValue }
+    }
+
+    @Published var mode: Mode = .train
+    @Published var isActive: Bool = false
+    @Published var liveLevel: Float = 0
+    @Published var embeddings: [[Float]] = []
+    @Published var latestScore: Int? = nil
+    @Published var scoreHistory: [Int] = []
+    @Published var statusMessage: String = "Press Start and speak freely (any phrases, commands, sentences)."
+    @Published var errorMessage: String? = nil
+
+    private let session = VoiceEngine.LiveTrainingSession()
+    private let processQueue = DispatchQueue(label: "enotix.MacVoco.live-calibration-ml", qos: .userInitiated)
+    private let maxPrototypes = 24
+    private weak var controller: AppController?
+
+    func attach(controller: AppController) {
+        self.controller = controller
+        if embeddings.isEmpty, let existing = controller.config.speakerVoiceprints, !existing.isEmpty {
+            embeddings = existing
+        }
+    }
+
+    func start() {
+        guard let controller, !isActive else { return }
+        errorMessage = nil
+        isActive = true
+        statusMessage = mode == .train
+            ? "Training live — keep talking naturally (watch your % rise)..."
+            : "Testing live — speak any phrase (not saving to profile)..."
+
+        session.onLevel = { [weak self] level in
+            self?.liveLevel = level
+        }
+        session.onError = { [weak self] msg in
+            self?.errorMessage = msg
+            self?.stop()
+        }
+        session.onUtterance = { [weak self] samples16k in
+            self?.handleUtterance(samples16k)
+        }
+        session.start(selectedMicrophoneUID: controller.config.selectedMicrophoneUID)
+    }
+
+    func stop() {
+        session.stop()
+        isActive = false
+        liveLevel = 0
+        if embeddings.isEmpty {
+            statusMessage = "Press Start and speak freely (any phrases, commands, sentences)."
+        } else {
+            statusMessage = "Saved \(embeddings.count) voice samples. Switch to Test Only to verify."
+        }
+    }
+
+    func reset() {
+        let wasActive = isActive
+        stop()
+        embeddings = []
+        latestScore = nil
+        scoreHistory = []
+        errorMessage = nil
+        controller?.clearVoiceprint()
+        statusMessage = "Profile cleared. Press Start and speak freely."
+        if wasActive {
+            start()
+        }
+    }
+
+    private func handleUtterance(_ samples16k: [Float]) {
+        guard let controller else { return }
+        let currentMode = mode
+        let existingEmbeddings = embeddings
+        let threshold = controller.config.voiceVerificationThreshold
+
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let emb = try controller.speakerVerifier.extractEmbedding(from: samples16k)
+                let score: Float?
+                if !existingEmbeddings.isEmpty {
+                    let centroid = SpeakerVerifier.averageVoiceprint(embeddings: existingEmbeddings)
+                    score = SpeakerVerifier.verifyScore(embedding: emb, centroid: centroid, prototypes: existingEmbeddings)
+                } else {
+                    score = nil
+                }
+
+                DispatchQueue.main.async {
+                    if let score {
+                        let pct = max(0, min(100, Int((score * 100).rounded())))
+                        self.latestScore = pct
+                        self.scoreHistory.append(pct)
+                        if self.scoreHistory.count > 8 {
+                            self.scoreHistory.removeFirst(self.scoreHistory.count - 8)
+                        }
+                    }
+
+                    if currentMode == .train {
+                        var updated = self.embeddings
+                        updated.append(emb)
+                        if updated.count > self.maxPrototypes {
+                            updated.removeFirst(updated.count - self.maxPrototypes)
+                        }
+                        self.embeddings = updated
+                        let avg = SpeakerVerifier.averageVoiceprint(embeddings: updated)
+                        controller.saveVoiceprint(avg, prototypes: updated, recommendedThreshold: nil)
+                        if let pct = self.latestScore {
+                            self.statusMessage = "Learned \(updated.count) samples · latest match: \(pct)%"
+                        } else {
+                            self.statusMessage = "Captured baseline sample 1 — keep talking..."
+                        }
+                    } else {
+                        if let pct = self.latestScore {
+                            let reqPct = Int((threshold * 100).rounded())
+                            self.statusMessage = pct >= reqPct
+                                ? "Test: Matched your voice (\(pct)% ≥ \(reqPct)%)"
+                                : "Test: Rejected (\(pct)% < \(reqPct)%)"
+                        } else {
+                            self.statusMessage = "No profile yet — switch to Train first."
+                        }
+                    }
+                }
+            } catch {
+                // Ignore very short noise bursts during continuous speech.
+            }
+        }
+    }
+}
+
+private struct VoiceCalibrationSheet: View {
+    @ObservedObject var controller: AppController
+    @StateObject private var cal = LiveCalibrationState()
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var modelReady = false
+    @State private var isDownloading = false
+    @State private var downloadProgress: Double = 0
+    @State private var downloadError: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Live Voice Calibration", systemImage: "person.wave.2.fill")
+                    .font(.headline)
+                Spacer()
+                Text("Apple Silicon Core ML")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !modelReady {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("MacVoco uses the on-device WeSpeaker ResNet34 Core ML model (7.2 MB) to verify your voice locally with zero cloud calls.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if isDownloading {
+                        ProgressView(value: downloadProgress)
+                            .progressViewStyle(.linear)
+                        Text("Downloading voice model... \(Int(downloadProgress * 100))%")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Download Model (7.2 MB)") {
+                            startDownload()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(10)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                Picker("Mode", selection: $cal.mode) {
+                    ForEach(LiveCalibrationState.Mode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: cal.mode) { _, _ in
+                    if cal.isActive {
+                        cal.stop()
+                        cal.start()
+                    }
+                }
+
+                // Live Match % Display
+                VStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(cal.latestScore.map { "\($0)%" } ?? "—")
+                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                            .foregroundStyle(scoreColor)
+                            .monospacedDigit()
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("\(cal.embeddings.count) phrases learned")
+                                .font(.caption.weight(.medium))
+                            Text("Threshold: \(Int((controller.config.voiceVerificationThreshold * 100).rounded()))%")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !cal.scoreHistory.isEmpty {
+                        HStack(spacing: 4) {
+                            Text("History:")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(cal.scoreHistory.map { "\($0)%" }.joined(separator: " → "))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                            Spacer()
+                        }
+                    }
+
+                    LevelMeterBar(level: cal.liveLevel)
+                        .frame(height: 8)
+                }
+                .padding(12)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+
+                HStack(spacing: 8) {
+                    if cal.isActive {
+                        Button("Stop") {
+                            cal.stop()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                    } else {
+                        Button(cal.mode == .train ? "Start Live Training" : "Start Live Test") {
+                            cal.start()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(cal.mode == .test && cal.embeddings.isEmpty)
+                    }
+
+                    Button("Reset Profile") {
+                        cal.reset()
+                    }
+                    .disabled(cal.embeddings.isEmpty)
+                }
+
+                Text(cal.statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            if let err = downloadError ?? cal.errorMessage {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+
+            Spacer()
+
+            HStack {
+                Spacer()
+                Button("Done") {
+                    cal.stop()
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 375, height: 355)
+        .onAppear {
+            controller.beginCalibrationSession()
+            cal.attach(controller: controller)
+            modelReady = controller.speakerVerifier.isModelDownloaded
+            if !modelReady {
+                startDownload()
+            }
+        }
+        .onDisappear {
+            cal.stop()
+            controller.endCalibrationSession()
+        }
+    }
+
+    private var scoreColor: Color {
+        guard let s = cal.latestScore else { return .secondary }
+        let thresholdPct = Int((controller.config.voiceVerificationThreshold * 100).rounded())
+        if s >= max(60, thresholdPct) { return .green }
+        if s >= thresholdPct { return .yellow }
+        return .orange
+    }
+
+    private func startDownload() {
+        isDownloading = true
+        downloadError = nil
+        controller.speakerVerifier.downloadModel(progress: { p in
+            downloadProgress = p
+        }, completion: { result in
+            isDownloading = false
+            switch result {
+            case .success:
+                modelReady = true
+            case .failure(let error):
+                downloadError = error.localizedDescription
+            }
+        })
     }
 }

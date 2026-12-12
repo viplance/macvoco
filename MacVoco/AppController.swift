@@ -10,12 +10,16 @@ final class AppController: ObservableObject {
     @Published private(set) var lastHeard: String = ""
     @Published private(set) var lastActionStatus: String = ""
     @Published private(set) var hasUnlockPassword: Bool = false
+    @Published private(set) var lastVoiceScore: Float? = nil
 
     let permissions = PermissionsManager()
+    let speakerVerifier = SpeakerVerifier()
     private let store: ConfigStore
     private let voiceEngine = VoiceEngine()
     private let deviceMonitor = AudioDeviceMonitor()
     private let actionExecutor = ActionExecutor()
+    private let verifyQueue = DispatchQueue(label: "enotix.MacVoco.speaker-verify", qos: .userInitiated)
+    private var resumeAfterCalibration = false
 
     private var wakeObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
@@ -53,10 +57,10 @@ final class AppController: ObservableObject {
         voiceEngine.onTranscript = { [weak self] transcript in
             self?.lastHeard = transcript
         }
-        voiceEngine.onCommandMatched = { [weak self] command, transcript in
+        voiceEngine.onCommandMatched = { [weak self] command, transcript, speechSamples in
             guard let self else { return }
             self.lastHeard = transcript
-            self.executeCommand(command)
+            self.handleMatchedCommand(command, speechSamples: speechSamples)
         }
         voiceEngine.onDiagnostic = { [weak self] message in
             self?.lastActionStatus = message
@@ -165,6 +169,101 @@ final class AppController: ObservableObject {
         config.keepSystemAwakeWhenOn = enabled
         persistConfig()
         syncEngineConfig()
+    }
+
+    func setVoiceVerificationEnabled(_ enabled: Bool) {
+        config.voiceVerificationEnabled = enabled
+        if !enabled {
+            speakerVerifier.unloadModel()
+            lastVoiceScore = nil
+        }
+        persistConfig()
+    }
+
+    func setVoiceVerificationThreshold(_ value: Double) {
+        config.voiceVerificationThreshold = max(0.10, min(0.95, value))
+        persistConfig()
+    }
+
+    func saveVoiceprint(_ voiceprint: [Float], prototypes: [[Float]], recommendedThreshold: Double? = nil) {
+        config.speakerVoiceprint = voiceprint
+        config.speakerVoiceprints = prototypes
+        config.speakerCalibrationSamples = prototypes.count
+        if let recommendedThreshold {
+            config.voiceVerificationThreshold = max(0.10, min(0.95, recommendedThreshold))
+        }
+        config.voiceVerificationEnabled = true
+        lastActionStatus = "Voice profile calibrated (\(prototypes.count) samples)"
+        persistConfig()
+    }
+
+    func clearVoiceprint() {
+        config.speakerVoiceprint = nil
+        config.speakerVoiceprints = nil
+        config.speakerCalibrationSamples = 0
+        config.voiceVerificationEnabled = false
+        lastVoiceScore = nil
+        speakerVerifier.unloadModel()
+        lastActionStatus = "Voice profile cleared"
+        persistConfig()
+    }
+
+    func beginCalibrationSession() {
+        if config.mode == .on {
+            resumeAfterCalibration = true
+            voiceEngine.stop()
+        } else {
+            resumeAfterCalibration = false
+        }
+    }
+
+    func endCalibrationSession() {
+        if resumeAfterCalibration && config.mode == .on {
+            resumeAfterCalibration = false
+            startEngine()
+        } else {
+            resumeAfterCalibration = false
+        }
+    }
+
+    private func handleMatchedCommand(_ command: VoiceCommand, speechSamples: [Float]) {
+        if ActionExecutor.isScreenLocked() {
+            guard case .wakeAndUnlock = command.action else {
+                lastActionStatus = "Ignored on lock screen: \(command.action.summary)"
+                return
+            }
+        }
+
+        guard config.isVoiceVerificationActive, let voiceprint = config.speakerVoiceprint else {
+            executeCommand(command)
+            return
+        }
+
+        let threshold = Float(config.voiceVerificationThreshold)
+        let prototypes = config.speakerVoiceprints
+        verifyQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let embedding = try self.speakerVerifier.extractEmbedding(from: speechSamples)
+                let score = SpeakerVerifier.verifyScore(embedding: embedding, centroid: voiceprint, prototypes: prototypes)
+                let pct = Int((score * 100).rounded())
+                let reqPct = Int((threshold * 100).rounded())
+
+                DispatchQueue.main.async {
+                    self.lastVoiceScore = score
+                    if score >= threshold {
+                        self.lastActionStatus = "Voice verified (\(pct)%) — \(command.action.summary)"
+                        self.executeCommand(command)
+                    } else {
+                        self.lastActionStatus = "Ignored: voice mismatch (\(pct)% < \(reqPct)%)"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.lastActionStatus = "Voice check skipped: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func addCommand(_ command: VoiceCommand) {

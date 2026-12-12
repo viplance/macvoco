@@ -16,6 +16,7 @@
 		A10000000000000000000009 = {isa = PBXBuildFile; fileRef = B10000000000000000000009;};
 		A1000000000000000000000A = {isa = PBXBuildFile; fileRef = B1000000000000000000000A;};
 		A1000000000000000000000B = {isa = PBXBuildFile; fileRef = B1000000000000000000000B;};
+		A1000000000000000000000F = {isa = PBXBuildFile; fileRef = B1000000000000000000000F;};
 
 		/* PBXFileReference */
 		B10000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacVoco/main.swift; sourceTree = "<group>";};
@@ -28,6 +29,7 @@
 		B10000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacVoco/AppController.swift; sourceTree = "<group>";};
 		B10000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacVoco/MenuBarView.swift; sourceTree = "<group>";};
 		B1000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacVoco/SelfTests.swift; sourceTree = "<group>";};
+		B1000000000000000000000F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacVoco/SpeakerVerifier.swift; sourceTree = "<group>";};
 		B1000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = MacVoco/Assets.xcassets; sourceTree = "<group>";};
 		B1000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = MacVoco/Info.plist; sourceTree = "<group>";};
 		B1000000000000000000000D = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MacVoco/MacVoco.entitlements; sourceTree = "<group>";};
@@ -49,6 +51,7 @@
 				B10000000000000000000008,
 				B10000000000000000000009,
 				B1000000000000000000000A,
+				B1000000000000000000000F,
 				B1000000000000000000000B,
 				B1000000000000000000000C,
 				B1000000000000000000000D,
@@ -110,6 +113,7 @@
 				A10000000000000000000008,
 				A10000000000000000000009,
 				A1000000000000000000000A,
+				A1000000000000000000000F,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
